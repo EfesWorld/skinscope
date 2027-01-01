@@ -1,0 +1,78 @@
+name: SkinScope
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */3 * * *'
+concurrency: skinscope-pages
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import verified original site once
+        if: hashFiles('public/index.html') == ''
+        env:
+          SOURCE: https://skinscope-cs2-7fj4.courageousyarrow2048.chatgpt.site
+        run: |
+          set -eu
+          export LC_ALL=C
+          mkdir -p public
+          cd public
+          for f in app.js catalog.json quotes.json; do
+            curl --fail --compressed --retry 3 -sSL "$SOURCE/$f" -o "$f"
+          done
+          curl --fail --compressed --retry 3 -sSL "$SOURCE/" -o original
+          head -c 9868 original > index.html
+          rm original
+          sha256sum -c <<'SUMS'
+          0565700f6b9e165366bf422230982c60ff00564b1c6264bce507599bdbf3c2af  index.html
+          03c72e6c8744205cbeb82fb5db6583816b3563683cb042c73793d220b3d94f07  app.js
+          36ec3d78b5f86333165161abdd47c15c1711ed60114e732a5d3b256821082eff  quotes.json
+          1ff72a0c5af160bb4581daace2b9f6cddd6dbfb2f6d780395d0a2333d7783f9e  catalog.json
+          SUMS
+          seq 0 95 | xargs -P 5 -I{} curl --fail --compressed --retry 3 -sSL "$SOURCE/{}.webp" -o {}.webp
+          cat *.webp | sha256sum | grep '^2149550ca255f52f9e078750e1cfa2296aa08061bc17441f4c01dee7132ce6ed '
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add .
+          git commit -m 'Import verified SkinScope catalog, images and interface'
+          git push origin HEAD:main
+      - name: Update offers and exchange rate
+        continue-on-error: ${{ github.event_name == 'push' }}
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs'
+          const names=['Factory New','Minimal Wear','Field-Tested','Well-Worn','Battle-Scarred']
+          const items=JSON.parse(fs.readFileSync('public/catalog.json')),feeds=[],dates=[]
+          for(const key of ['csfloat','lisskins','skinport']){
+            const r=await fetch('https://prices.csgotrader.app/latest/'+key+'.json',{signal:AbortSignal.timeout(30000)})
+            if(!r.ok) throw Error(key)
+            dates.push(Date.parse(r.headers.get('Last-Modified')))
+            feeds.push(await r.json())
+          }
+          const rows=items.map(x=>names.map(w=>{
+            const k=x.n+' ('+w+')',c=feeds[0][k]
+            return [c?.starting_at?.price,feeds[1][k]?.price,feeds[2][k]?.starting_at,c?.highest_order?.price].map(n=>Number.isFinite(n)&&n>0?n:null)
+          }))
+          for(let i=0;i<3;i++) if(rows.filter(row=>row.some(v=>v[i])).length<1000)throw Error('Incomplete feed')
+          const f=await fetch('https://api.frankfurter.dev/v1/latest?base=USD&symbols=EUR').then(r=>r.json())
+          if(!f.rates?.EUR)throw Error('Missing exchange rate')
+          fs.writeFileSync('public/quotes.json',JSON.stringify({date:new Date(Math.min(...dates)).toISOString(),rows,rate:f.rates.EUR,fx:f.date}))
+          JS
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - uses: actions/deploy-pages@v4
+        id: publish
